@@ -1,5 +1,13 @@
 import SwiftUI
 import Foundation
+import AppKit
+
+// MARK: - App Identity
+
+let appName    = "MicCameraGuard"
+let appVersion = "1.0.0"
+let appTagline = "Monitor microphone and camera access in real-time — all from your menu bar."
+let githubRepo = "BogdanAlinTudorache/MicCameraGuard"
 
 // MARK: - Color Extension
 
@@ -7,7 +15,21 @@ extension Color {
     init(hex: String) {
         var s = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
         var n: UInt64 = 0; Scanner(string: s).scanHexInt64(&n)
-        self.init(red: Double((n >> 16) & 0xFF)/255, green: Double((n >> 8) & 0xFF)/255, blue: Double(n & 0xFF)/255)
+        self.init(
+            red:   Double((n >> 16) & 0xFF) / 255,
+            green: Double((n >> 8)  & 0xFF) / 255,
+            blue:  Double( n        & 0xFF) / 255
+        )
+    }
+}
+
+// MARK: - Cursor Extension
+
+extension View {
+    func cursor(_ cursor: NSCursor) -> some View {
+        self.onHover { inside in
+            if inside { cursor.push() } else { NSCursor.pop() }
+        }
     }
 }
 
@@ -23,8 +45,30 @@ struct AccessEvent: Codable, Identifiable {
     enum AccessType: String, Codable { case microphone, camera }
 }
 
-enum ViewMode { case monitor, history, settings }
-enum AppTheme: String, CaseIterable { case system, light, dark }
+enum ViewMode: String, CaseIterable {
+    case monitor  = "Monitor"
+    case history  = "History"
+    case settings = "Settings"
+
+    var icon: String {
+        switch self {
+        case .monitor:  return "checkmark.shield.fill"
+        case .history:  return "clock"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+enum AppTheme: String, CaseIterable {
+    case system = "System"
+    case light  = "Light"
+    case dark   = "Dark"
+}
+
+enum ColorPreset: String, CaseIterable {
+    case `default`  = "Default"
+    case tokyoNight = "Tokyo Night"
+}
 
 // MARK: - Storage
 
@@ -61,10 +105,13 @@ final class PrivacyMonitor: NSObject, ObservableObject {
     @Published var activeCameraApps: [String] = []
     @Published var recentEvents: [AccessEvent] = []
     @Published var currentView: ViewMode = .monitor
+    @Published var updateStatus: String = ""
+    @Published var isCheckingUpdate: Bool = false
 
-    @AppStorage("showNotifications") var showNotifications: Bool = true
-    @AppStorage("pollInterval") var pollInterval: Int = 2
-    @AppStorage("appTheme") var appTheme: String = "system"
+    @AppStorage("showNotifications") var showNotifications: Bool   = true
+    @AppStorage("pollInterval")      var pollInterval:      Int    = 2
+    @AppStorage("appTheme")          var appTheme:          String = "system"
+    @AppStorage("colorPreset")       var colorPreset:       String = "default"
 
     private var pollTimer: Timer?
 
@@ -89,28 +136,17 @@ final class PrivacyMonitor: NSObject, ObservableObject {
         let micApps = detectMicAccess()
         let cameraApps = detectCameraAccess()
 
-        // Log new events
-        let now = Date()
-        for app in micApps {
-            if !activeMicApps.contains(app) {
-                addEvent(app, type: .microphone, active: true)
-            }
+        for app in micApps where !activeMicApps.contains(app) {
+            addEvent(app, type: .microphone, active: true)
         }
-        for app in activeMicApps {
-            if !micApps.contains(app) {
-                addEvent(app, type: .microphone, active: false)
-            }
+        for app in activeMicApps where !micApps.contains(app) {
+            addEvent(app, type: .microphone, active: false)
         }
-
-        for app in cameraApps {
-            if !activeCameraApps.contains(app) {
-                addEvent(app, type: .camera, active: true)
-            }
+        for app in cameraApps where !activeCameraApps.contains(app) {
+            addEvent(app, type: .camera, active: true)
         }
-        for app in activeCameraApps {
-            if !cameraApps.contains(app) {
-                addEvent(app, type: .camera, active: false)
-            }
+        for app in activeCameraApps where !cameraApps.contains(app) {
+            addEvent(app, type: .camera, active: false)
         }
 
         activeMicApps = micApps
@@ -120,7 +156,6 @@ final class PrivacyMonitor: NSObject, ObservableObject {
     private func addEvent(_ app: String, type: AccessEvent.AccessType, active: Bool) {
         let event = AccessEvent(appName: app, accessType: type, timestamp: Date(), isActive: active)
         recentEvents.insert(event, at: 0)
-        // Keep last 100 events
         recentEvents = Array(recentEvents.prefix(100))
         PrivacyStorage.shared.save(recentEvents)
     }
@@ -140,7 +175,6 @@ final class PrivacyMonitor: NSObject, ObservableObject {
             let output = String(data: data, encoding: .utf8) ?? ""
             task.waitUntilExit()
 
-            // Parse for apps using audio input
             var apps: Set<String> = []
             for line in output.components(separatedBy: "\n") {
                 if line.contains("REG") && (line.contains("coreaudio") || line.contains("recording")) {
@@ -174,7 +208,6 @@ final class PrivacyMonitor: NSObject, ObservableObject {
 
             var apps: Set<String> = []
             for line in output.components(separatedBy: "\n") {
-                // Parse log for app names accessing camera
                 if line.contains("[") && line.contains("]") {
                     let parts = line.components(separatedBy: "[")
                     for part in parts {
@@ -199,9 +232,61 @@ final class PrivacyMonitor: NSObject, ObservableObject {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!)
     }
 
-    deinit {
-        pollTimer?.invalidate()
+    // MARK: Updates
+
+    func checkForUpdates() {
+        isCheckingUpdate = true; updateStatus = ""
+        guard let url = URL(string: "https://api.github.com/repos/\(githubRepo)/releases/latest") else {
+            isCheckingUpdate = false; updateStatus = "Invalid URL"; return
+        }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            DispatchQueue.main.async {
+                self.isCheckingUpdate = false
+                guard let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag  = json["tag_name"] as? String else {
+                    self.updateStatus = "Could not check for updates"; return
+                }
+                let latest = tag.trimmingCharacters(in: .init(charactersIn: "v"))
+                self.updateStatus = latest == appVersion
+                    ? "✓ v\(appVersion) — up to date"
+                    : "↑ v\(latest) available — download at GitHub"
+            }
+        }.resume()
     }
+
+    deinit { pollTimer?.invalidate() }
+}
+
+// MARK: - Shared Toolbar
+
+private func makeToolbar(monitor: PrivacyMonitor) -> some View {
+    HStack(spacing: 12) {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.title3).foregroundStyle(.blue)
+            Text(appName)
+                .font(.title3).fontWeight(.semibold)
+        }
+        Spacer()
+        ForEach(ViewMode.allCases, id: \.self) { mode in
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { monitor.currentView = mode }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: mode.icon)
+                    Text(mode.rawValue)
+                }
+                .font(.callout)
+                .foregroundStyle(monitor.currentView == mode ? .primary : .secondary)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(monitor.currentView == mode ? Color.accentColor.opacity(0.15) : Color.clear)
+                .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+    .padding(.horizontal, 14).padding(.vertical, 10)
 }
 
 // MARK: - Monitor View
@@ -223,34 +308,17 @@ struct PrivacyMonitorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("MicCameraGuard")
-                    .font(.headline)
-                Spacer()
-                Button { withAnimation { monitor.currentView = .history } } label: {
-                    Image(systemName: "clock.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                Button { withAnimation { monitor.currentView = .settings } } label: {
-                    Image(systemName: "gearshape").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 10)
-
+            makeToolbar(monitor: monitor)
             Divider()
 
             // Status card
             VStack(spacing: 12) {
                 HStack {
                     Image(systemName: statusIcon)
-                        .font(.title2)
-                        .foregroundStyle(statusColor)
+                        .font(.title2).foregroundStyle(statusColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(statusText)
-                            .font(.callout).fontWeight(.medium)
-                        Text(statusDetail)
-                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(statusText).font(.callout).fontWeight(.medium)
+                        Text(statusDetail).font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
@@ -264,16 +332,16 @@ struct PrivacyMonitorView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    // Camera apps
                     if !monitor.activeCameraApps.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Image(systemName: "video.fill").foregroundStyle(.red).font(.caption)
-                                Text("CAMERA ACCESS").font(.caption2).fontWeight(.semibold).foregroundStyle(.secondary)
+                                Text("CAMERA ACCESS")
+                                    .font(.caption2).fontWeight(.semibold).foregroundStyle(.secondary)
                                 Spacer()
-                                Button("Settings") { monitor.openCameraSettings() }
-                                    .font(.caption2).foregroundStyle(.red)
-                                    .buttonStyle(.plain)
+                                Button("Settings ↗") { monitor.openCameraSettings() }
+                                    .font(.caption2).foregroundStyle(.red).buttonStyle(.plain)
+                                    .cursor(.pointingHand)
                             }
                             ForEach(monitor.activeCameraApps, id: \.self) { app in
                                 Text(app).font(.callout).padding(.vertical, 4)
@@ -283,16 +351,16 @@ struct PrivacyMonitorView: View {
                         Divider()
                     }
 
-                    // Microphone apps
                     if !monitor.activeMicApps.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Image(systemName: "mic.fill").foregroundStyle(.orange).font(.caption)
-                                Text("MICROPHONE ACCESS").font(.caption2).fontWeight(.semibold).foregroundStyle(.secondary)
+                                Text("MICROPHONE ACCESS")
+                                    .font(.caption2).fontWeight(.semibold).foregroundStyle(.secondary)
                                 Spacer()
-                                Button("Settings") { monitor.openMicSettings() }
-                                    .font(.caption2).foregroundStyle(.orange)
-                                    .buttonStyle(.plain)
+                                Button("Settings ↗") { monitor.openMicSettings() }
+                                    .font(.caption2).foregroundStyle(.orange).buttonStyle(.plain)
+                                    .cursor(.pointingHand)
                             }
                             ForEach(monitor.activeMicApps, id: \.self) { app in
                                 Text(app).font(.callout).padding(.vertical, 4)
@@ -302,13 +370,11 @@ struct PrivacyMonitorView: View {
                         Divider()
                     }
 
-                    // All clear
                     if monitor.activeCameraApps.isEmpty && monitor.activeMicApps.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "checkmark.shield.fill")
                                 .font(.title2).foregroundStyle(.green)
-                            Text("All Clear")
-                                .font(.callout).fontWeight(.medium)
+                            Text("All Clear").font(.callout).fontWeight(.medium)
                             Text("No apps are accessing your camera or microphone.")
                                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         }
@@ -321,38 +387,27 @@ struct PrivacyMonitorView: View {
             Divider()
 
             HStack {
-                Text("Last updated: \(formattedTime(Date()))")
+                Text("Polling every \(monitor.pollInterval)s")
                     .font(.caption2).foregroundStyle(.secondary)
                 Spacer()
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .buttonStyle(.plain).font(.caption2).foregroundStyle(.tertiary)
+                    .cursor(.pointingHand)
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
         }
-        .frame(width: 360, height: 420)
     }
 
     private var statusText: String {
-        if !monitor.activeCameraApps.isEmpty {
-            return "Camera Active"
-        } else if !monitor.activeMicApps.isEmpty {
-            return "Microphone Active"
-        } else {
-            return "Privacy Protected"
-        }
+        if !monitor.activeCameraApps.isEmpty { return "Camera Active" }
+        if !monitor.activeMicApps.isEmpty    { return "Microphone Active" }
+        return "Privacy Protected"
     }
 
     private var statusDetail: String {
-        if !monitor.activeCameraApps.isEmpty {
-            return "\(monitor.activeCameraApps.count) app using camera"
-        } else if !monitor.activeMicApps.isEmpty {
-            return "\(monitor.activeMicApps.count) app using mic"
-        } else {
-            return "No access detected"
-        }
-    }
-
-    private func formattedTime(_ date: Date) -> String {
-        let f = DateFormatter(); f.timeStyle = .short
-        return f.string(from: date)
+        if !monitor.activeCameraApps.isEmpty { return "\(monitor.activeCameraApps.count) app using camera" }
+        if !monitor.activeMicApps.isEmpty    { return "\(monitor.activeMicApps.count) app using mic" }
+        return "No access detected"
     }
 }
 
@@ -363,29 +418,18 @@ struct AccessHistoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button { withAnimation { monitor.currentView = .monitor } } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left").font(.callout)
-                        Text("Back").font(.callout)
-                    }.foregroundStyle(Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                Spacer()
-                Text("History (24h)").font(.headline)
-                Spacer()
-                Text("Back").font(.callout).opacity(0)
-            }
-            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
-
+            makeToolbar(monitor: monitor)
             Divider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if monitor.recentEvents.isEmpty {
-                        Text("No access events").font(.callout).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 40)
+                        VStack(spacing: 10) {
+                            Image(systemName: "tray").font(.system(size: 28)).foregroundStyle(.tertiary)
+                            Text("No access events yet").font(.callout).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
                     } else {
                         ForEach(monitor.recentEvents.prefix(50)) { event in
                             HStack(spacing: 10) {
@@ -393,8 +437,7 @@ struct AccessHistoryView: View {
                                     .foregroundStyle(event.accessType == .camera ? .red : .orange)
                                     .font(.caption)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(event.appName)
-                                        .font(.callout)
+                                    Text(event.appName).font(.callout)
                                     Text(timeAgo(event.timestamp))
                                         .font(.caption2).foregroundStyle(.secondary)
                                 }
@@ -420,7 +463,6 @@ struct AccessHistoryView: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
         }
-        .frame(width: 360, height: 420)
     }
 
     private func timeAgo(_ date: Date) -> String {
@@ -441,72 +483,117 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button { withAnimation { monitor.currentView = .monitor } } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left").font(.callout)
-                        Text("Back").font(.callout)
-                    }.foregroundStyle(Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                Spacer()
-                Text("Settings").font(.headline)
-                Spacer()
-                Text("Back").font(.callout).opacity(0)
-            }
-            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
-
+            makeToolbar(monitor: monitor)
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    section("MONITORING") {
-                        Toggle("Show notifications", isOn: $monitor.showNotifications).font(.callout)
-                        Picker("Poll interval", selection: $monitor.pollInterval) {
-                            Text("1s").tag(1)
-                            Text("2s").tag(2)
-                            Text("5s").tag(5)
-                            Text("10s").tag(10)
-                        }
-                        .pickerStyle(.segmented).labelsHidden()
-                    }
+                VStack(alignment: .leading, spacing: 24) {
 
-                    section("APPEARANCE") {
-                        Picker("Theme", selection: $monitor.appTheme) {
-                            ForEach(AppTheme.allCases, id: \.rawValue) {
-                                Text($0.rawValue.capitalized).tag($0.rawValue)
+                    // 1 — Monitoring
+                    settingSection("Monitoring") {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Toggle(isOn: $monitor.showNotifications) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Show Notifications").font(.callout).fontWeight(.medium)
+                                    Text("Alert when a new app begins accessing hardware").font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Poll Interval").font(.callout).fontWeight(.medium)
+                                Picker("", selection: $monitor.pollInterval) {
+                                    Text("1s").tag(1)
+                                    Text("2s").tag(2)
+                                    Text("5s").tag(5)
+                                    Text("10s").tag(10)
+                                }
+                                .pickerStyle(.segmented).labelsHidden()
                             }
                         }
-                        .pickerStyle(.segmented).labelsHidden()
                     }
 
-                    section("ABOUT") {
-                        Text("MicCameraGuard v1.0").font(.callout)
-                        Text("Monitor microphone and camera access in real-time.")
-                            .font(.caption).foregroundStyle(.secondary)
+                    // 2 — Appearance
+                    settingSection("Appearance") {
+                        VStack(alignment: .leading, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Theme").font(.callout).fontWeight(.medium)
+                                Picker("", selection: $monitor.appTheme) {
+                                    ForEach(AppTheme.allCases, id: \.rawValue) {
+                                        Text($0.rawValue).tag($0.rawValue.lowercased())
+                                    }
+                                }
+                                .pickerStyle(.segmented).labelsHidden()
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Color Preset").font(.callout).fontWeight(.medium)
+                                Picker("", selection: $monitor.colorPreset) {
+                                    ForEach(ColorPreset.allCases, id: \.rawValue) {
+                                        Text($0.rawValue).tag($0.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.segmented).labelsHidden()
+                            }
+                        }
+                    }
+
+                    // 3 — Updates
+                    settingSection("Updates") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button(monitor.isCheckingUpdate ? "Checking…" : "Check for Updates") {
+                                monitor.checkForUpdates()
+                            }
+                            .disabled(monitor.isCheckingUpdate)
+                            if !monitor.updateStatus.isEmpty {
+                                Text(monitor.updateStatus)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    // 4 — About
+                    settingSection("About") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("\(appName) v\(appVersion)").font(.callout).fontWeight(.medium)
+                                Spacer()
+                                Link("Changelog ↗",
+                                     destination: URL(string: "https://github.com/\(githubRepo)/commits/main/")!)
+                                    .font(.caption)
+                            }
+                            Text(appTagline)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("All data stored locally. Nothing leaves your Mac.")
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
                     }
                 }
-                .padding(16)
+                .padding(20)
             }
 
             Divider()
-
             HStack {
                 Spacer()
-                Button("Quit MicCameraGuard") { NSApplication.shared.terminate(nil) }
-                    .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+                Button("Quit \(appName)") { NSApplication.shared.terminate(nil) }
+                    .buttonStyle(.bordered).controlSize(.small).foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, 12)
         }
-        .frame(width: 360, height: 420)
     }
 
     @ViewBuilder
-    private func section<C: View>(_ label: String, @ViewBuilder content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.caption2).fontWeight(.semibold).foregroundStyle(.secondary)
+    private func settingSection<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.caption).fontWeight(.bold)
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
             content()
+                .padding(16)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .cornerRadius(10)
         }
     }
 }
@@ -515,25 +602,32 @@ struct SettingsView: View {
 
 struct ContentView: View {
     @ObservedObject var monitor: PrivacyMonitor
+    @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
         Group {
             switch monitor.currentView {
-            case .monitor: PrivacyMonitorView(monitor: monitor)
-            case .history: AccessHistoryView(monitor: monitor)
+            case .monitor:  PrivacyMonitorView(monitor: monitor)
+            case .history:  AccessHistoryView(monitor: monitor)
             case .settings: SettingsView(monitor: monitor)
             }
         }
-        .onAppear { applyTheme() }
-        .onChange(of: monitor.appTheme) { _ in applyTheme() }
+        .background(themedBackground)
+        .onAppear  { applyTheme() }
+        .onChange(of: monitor.appTheme)    { _ in applyTheme() }
+        .onChange(of: monitor.colorPreset) { _ in applyTheme() }
+    }
+
+    private var themedBackground: Color {
+        guard monitor.colorPreset == ColorPreset.tokyoNight.rawValue else { return .clear }
+        return colorScheme == .dark ? Color(hex: "24283b") : Color(hex: "e6e7ed")
     }
 
     private func applyTheme() {
-        switch monitor.appTheme {
-        case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        case "dark":  NSApp.appearance = NSAppearance(named: .darkAqua)
-        default:      NSApp.appearance = nil
-        }
+        let t = AppTheme(rawValue: monitor.appTheme.capitalized) ?? .system
+        NSApp.appearance = t == .light ? NSAppearance(named: .aqua)
+                         : t == .dark  ? NSAppearance(named: .darkAqua)
+                         : nil
     }
 }
 
@@ -546,6 +640,7 @@ struct MicCameraGuardApp: App {
     var body: some Scene {
         MenuBarExtra {
             ContentView(monitor: monitor)
+                .frame(width: 400, height: 480)
         } label: {
             HStack(spacing: 4) {
                 if !monitor.activeCameraApps.isEmpty {
